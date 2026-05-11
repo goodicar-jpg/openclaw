@@ -22,7 +22,7 @@ describe("Dockerfile", () => {
     expect(dockerfile).toContain(
       'ARG OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE="node:24-bookworm-slim@sha256:e8e2e91b1378f83c5b2dd15f0247f34110e2fe895f6ca7719dbb780f929368eb"',
     );
-    expect(dockerfile).toContain("FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS ext-deps");
+    expect(dockerfile).toContain("FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS workspace-deps");
     expect(dockerfile).toContain("FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS build");
     expect(dockerfile).toContain("FROM ${OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE} AS base-runtime");
     expect(dockerfile).toContain("FROM base-runtime");
@@ -80,6 +80,20 @@ describe("Dockerfile", () => {
     expect(dockerfile).toContain("apt-get install -y --no-install-recommends xvfb");
   });
 
+  it("uses the Docker target platform for pnpm install and prune", async () => {
+    const dockerfile = await readFile(dockerfilePath, "utf8");
+
+    expect(dockerfile).toContain("pnpm install --frozen-lockfile \\");
+    expect(dockerfile).toContain("CI=true pnpm prune --prod \\");
+    expect(dockerfile).toContain("--config.offline=true");
+    expect(dockerfile.split("--config.supportedArchitectures.os=linux").length - 1).toBe(2);
+    expect(
+      dockerfile.split("--config.supportedArchitectures.cpu=\"$(node -p 'process.arch')\"").length -
+        1,
+    ).toBe(2);
+    expect(dockerfile.split("--config.supportedArchitectures.libc=glibc").length - 1).toBe(2);
+  });
+
   it("verifies matrix-sdk-crypto native addons without hardcoded pnpm virtual-store paths", async () => {
     const dockerfile = await readFile(dockerfilePath, "utf8");
     expect(dockerfile).toContain("Verifying critical native addons");
@@ -100,11 +114,39 @@ describe("Dockerfile", () => {
     const distImportHelperIndex = dockerfile.indexOf(
       "COPY scripts/lib/package-dist-imports.mjs ./scripts/lib/package-dist-imports.mjs",
     );
+    const runtimeWorkspaceHelperIndex = dockerfile.indexOf(
+      "COPY scripts/docker/write-runtime-pnpm-workspace.mjs",
+    );
+    const packageManifestIndex = dockerfile.indexOf(
+      "COPY --from=workspace-deps /out/packages/ ./packages/",
+    );
+    const extensionManifestIndex = dockerfile.indexOf(
+      "COPY --from=workspace-deps /out/${OPENCLAW_BUNDLED_PLUGIN_DIR}/ ./${OPENCLAW_BUNDLED_PLUGIN_DIR}/",
+    );
 
     expect(postinstallIndex).toBeGreaterThan(-1);
     expect(distImportHelperIndex).toBeGreaterThan(-1);
+    expect(runtimeWorkspaceHelperIndex).toBeGreaterThan(-1);
+    expect(packageManifestIndex).toBeGreaterThan(-1);
+    expect(extensionManifestIndex).toBeGreaterThan(-1);
     expect(postinstallIndex).toBeLessThan(installIndex);
     expect(distImportHelperIndex).toBeLessThan(installIndex);
+    expect(runtimeWorkspaceHelperIndex).toBeLessThan(installIndex);
+    expect(packageManifestIndex).toBeLessThan(installIndex);
+    expect(extensionManifestIndex).toBeLessThan(installIndex);
+  });
+
+  it("does not let pnpm resync the full source workspace during Docker build scripts", async () => {
+    const dockerfile = await readFile(dockerfilePath, "utf8");
+
+    expect(dockerfile).toContain(
+      "NODE_OPTIONS=--max-old-space-size=8192 pnpm_config_verify_deps_before_run=false pnpm build:docker",
+    );
+    expect(dockerfile).toContain(
+      "pnpm_config_verify_deps_before_run=false pnpm canvas:a2ui:bundle",
+    );
+    expect(dockerfile).toContain("pnpm_config_verify_deps_before_run=false pnpm ui:build");
+    expect(dockerfile).toContain("pnpm_config_verify_deps_before_run=false pnpm qa:lab:build");
   });
 
   it("prunes runtime dependencies after the build stage", async () => {
@@ -120,14 +162,27 @@ describe("Dockerfile", () => {
     expect(dockerfile).toContain(
       'Example: docker build --build-arg OPENCLAW_EXTENSIONS="diagnostics-otel,matrix" .',
     );
-    expect(dockerfile.split(normalizedExtensionLoop).length - 1).toBe(2);
+    expect(dockerfile.split(normalizedExtensionLoop).length - 1).toBe(1);
+    expect(dockerfile).toContain("node scripts/docker/write-runtime-pnpm-workspace.mjs");
+    expect(dockerfile).toContain(
+      "RUN --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \\",
+    );
+    expect(dockerfile).toContain('--bundled-plugin-dir "$OPENCLAW_BUNDLED_PLUGIN_DIR"');
+    expect(dockerfile).toContain('--extensions "$OPENCLAW_EXTENSIONS"');
+    expect(dockerfile).toContain("--output /tmp/pnpm-workspace.runtime.yaml");
+    expect(dockerfile).toContain("COPY --from=workspace-deps /out/packages/ ./packages/");
     expect(dockerfile).toContain("pnpm-workspace.runtime.yaml");
-    expect(dockerfile).toContain("  - ui\\n");
-    expect(dockerfile).toContain("CI=true pnpm_config_frozen_lockfile=false pnpm prune --prod");
+    expect(dockerfile).toContain("CI=true pnpm prune --prod \\");
+    expect(dockerfile).toContain("--config.offline=true");
+    expect(dockerfile).toContain("--config.supportedArchitectures.os=linux");
+    expect(dockerfile).toContain(
+      "--config.supportedArchitectures.cpu=\"$(node -p 'process.arch')\"",
+    );
+    expect(dockerfile).toContain("--config.supportedArchitectures.libc=glibc");
     expect(dockerfile).toContain(
       'OPENCLAW_EXTENSIONS="$OPENCLAW_EXTENSIONS" node scripts/prune-docker-plugin-dist.mjs',
     );
-    expect(dockerfile).toContain("prune must not rediscover unrelated workspaces");
+    expect(dockerfile).toContain("runtime workspace config on the same pnpm policy");
     expect(dockerfile).not.toContain(
       `npm install --prefix "${BUNDLED_PLUGIN_ROOT_DIR}/$ext" --omit=dev --silent`,
     );
@@ -147,26 +202,22 @@ describe("Dockerfile", () => {
     const pnpmWorkspace = YAML.parse(await readFile(pnpmWorkspacePath, "utf8")) as {
       patchedDependencies?: Record<string, string>;
     };
-    const saveSourceWorkspace = "cp pnpm-workspace.yaml /tmp/pnpm-workspace.source.yaml";
-    const usePruneWorkspace = "cp /tmp/pnpm-workspace.runtime.yaml pnpm-workspace.yaml";
-    const pruneProd = "CI=true pnpm_config_frozen_lockfile=false pnpm prune --prod";
-    const restoreSourceWorkspace = "cp /tmp/pnpm-workspace.source.yaml pnpm-workspace.yaml";
+    const writeRuntimeWorkspace = "node scripts/docker/write-runtime-pnpm-workspace.mjs";
+    const useRuntimeWorkspace = "cp /tmp/pnpm-workspace.runtime.yaml pnpm-workspace.yaml";
+    const pruneProd = "CI=true pnpm prune --prod";
     const finalWorkspaceCopy =
       "COPY --from=runtime-assets --chown=node:node /app/pnpm-workspace.yaml .";
 
     expect(Object.keys(pnpmWorkspace.patchedDependencies ?? {})).not.toHaveLength(0);
-    expect(dockerfile).toContain(saveSourceWorkspace);
-    expect(dockerfile).toContain(usePruneWorkspace);
-    expect(dockerfile).toContain(restoreSourceWorkspace);
+    expect(dockerfile).toContain(writeRuntimeWorkspace);
+    expect(dockerfile).toContain("--output /tmp/pnpm-workspace.runtime.yaml");
+    expect(dockerfile).toContain(useRuntimeWorkspace);
     expect(dockerfile).toContain(finalWorkspaceCopy);
-    expect(dockerfile.indexOf(saveSourceWorkspace)).toBeLessThan(
-      dockerfile.indexOf(usePruneWorkspace),
+    expect(dockerfile.indexOf(writeRuntimeWorkspace)).toBeLessThan(
+      dockerfile.indexOf(useRuntimeWorkspace),
     );
-    expect(dockerfile.indexOf(usePruneWorkspace)).toBeLessThan(dockerfile.indexOf(pruneProd));
-    expect(dockerfile.indexOf(pruneProd)).toBeLessThan(dockerfile.indexOf(restoreSourceWorkspace));
-    expect(dockerfile.indexOf(restoreSourceWorkspace)).toBeLessThan(
-      dockerfile.indexOf(finalWorkspaceCopy),
-    );
+    expect(dockerfile.indexOf(useRuntimeWorkspace)).toBeLessThan(dockerfile.indexOf(pruneProd));
+    expect(dockerfile.indexOf(pruneProd)).toBeLessThan(dockerfile.indexOf(finalWorkspaceCopy));
     expect(dockerfile).toContain(
       "COPY --from=runtime-assets --chown=node:node /app/patches ./patches",
     );
