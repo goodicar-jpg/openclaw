@@ -1,0 +1,11 @@
+{
+  "keyword": "Breeze Sensors",
+  "input_xlsx": "/Users/daniel/Desktop/水利气象采购商/Breeze_Sensors_网易外贸通海关数据20客户_2026-05-11.xlsx",
+  "sheet_name": "Breeze Sensors 20客户",
+  "output_json": "/Users/daniel/Desktop/水利气象采购商/外贸通自动补录代码/breeze_contacts.json",
+  "companies": [
+    "Monark Peru S.a.",
+    "A And D Engineering Inc.",
+    "Intex Technologies India Ltd."
+  ]
+}
