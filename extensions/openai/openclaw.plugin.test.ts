@@ -103,6 +103,7 @@ describe("OpenAI plugin manifest", () => {
     const apiKey = choices.find(
       (choice) => choice.provider === "openai" && choice.method === "api-key",
     );
+    const codexApiKey = choices.find((choice) => choice.choiceId === "openai-codex-api-key");
 
     expect(codexBrowserLogin).toMatchObject({
       choiceLabel: "OpenAI Codex Browser Login",
@@ -123,6 +124,13 @@ describe("OpenAI plugin manifest", () => {
       groupId: "openai",
       groupLabel: "OpenAI",
       groupHint: "Direct API key",
+    });
+    expect(codexApiKey).toMatchObject({
+      choiceLabel: "OpenAI API Key Backup",
+      choiceHint: "Use an OpenAI API key when your Codex subscription is unavailable",
+      groupId: "openai-codex",
+      groupLabel: "OpenAI Codex",
+      groupHint: "ChatGPT/Codex sign-in",
     });
     expect(choices.map((choice) => choice.choiceLabel)).not.toContain(
       "OpenAI Codex (ChatGPT OAuth)",
